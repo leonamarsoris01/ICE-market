@@ -1,128 +1,66 @@
 import { parsearTextoACentavos } from './dinero';
-import type { Moneda } from '../types/modelo';
+import type {
+  Configuracion,
+  DetalleTasaMoneda,
+  Moneda,
+  TasasSnapshot,
+} from '../types/modelo';
 
-export const ELTOQUE_ENDPOINT = 'https://tasas.eltoque.com/v1/trmi';
-const STORAGE_ELTOQUE_KEY = 'bodega_eltoque_local_v1';
-const COOLDOWN_MS = 30_000;
-const TIMEOUT_MS = 20_000;
+export const TASAS_WORKER_ENDPOINT = 'https://tasa-ice.leonamarsoris01.workers.dev';
+export const INTERVALO_AUTO_CONSULTA_MS = 5 * 60 * 1000; // 5 minutos
+export const HORAS_TASA_VIEJA_MS = 24 * 60 * 60 * 1000; // 24 horas
 
-export interface MapeoEltoque {
-  USD: string | null;
-  EUR: string | null;
-  MLC: string | null;
-}
+const LEGACY_ELTOQUE_STORAGE_KEY = 'bodega_eltoque_local_v1';
+const STORAGE_ULTIMA_AUTO_MS_KEY = 'ice_tasa_ultima_auto_ms_v1';
+const TIMEOUT_MS = 10_000; // 10 segundos
 
-export interface ConfigEltoqueLocal {
-  token: string;
-  parametros: string;
-  mapeo: MapeoEltoque;
-  ultimaConsultaMs: number;
-}
+export type MonedaDivisa = 'USD' | 'EUR' | 'MLC';
+export const MONEDAS_DIVISA: MonedaDivisa[] = ['USD', 'EUR', 'MLC'];
 
-export interface CandidatoNumeroEltoque {
-  ruta: string;
-  valorTexto: string;
-  centavos: number;
-}
-
-export type ResultadoConsultaEltoque =
+export type ResultadoConsultaWorker =
   | {
       ok: true;
-      candidatos: CandidatoNumeroEltoque[];
-      rawJson: unknown;
-      consultadoEnIso: string;
+      tasas: TasasSnapshot;
+      actualizadoEnIso: string;
     }
   | {
       ok: false;
-      esCors: boolean;
       mensaje: string;
     };
 
-export function leerConfigEltoqueLocal(): ConfigEltoqueLocal {
-  const defecto: ConfigEltoqueLocal = {
-    token: '',
-    parametros: '',
-    mapeo: { USD: null, EUR: null, MLC: null },
-    ultimaConsultaMs: 0,
-  };
+/**
+ * Elimina cualquier token o configuración previa de elTOQUE en el almacenamiento local.
+ */
+export function limpiarTokenEltoqueLegacy(): void {
   try {
-    const raw = localStorage.getItem(STORAGE_ELTOQUE_KEY);
-    if (!raw) return defecto;
-    const parsed = JSON.parse(raw) as Partial<ConfigEltoqueLocal>;
-    return {
-      token: typeof parsed.token === 'string' ? parsed.token : '',
-      parametros: typeof parsed.parametros === 'string' ? parsed.parametros : '',
-      mapeo: {
-        USD: typeof parsed.mapeo?.USD === 'string' ? parsed.mapeo.USD : null,
-        EUR: typeof parsed.mapeo?.EUR === 'string' ? parsed.mapeo.EUR : null,
-        MLC: typeof parsed.mapeo?.MLC === 'string' ? parsed.mapeo.MLC : null,
-      },
-      ultimaConsultaMs:
-        typeof parsed.ultimaConsultaMs === 'number' && parsed.ultimaConsultaMs >= 0
-          ? parsed.ultimaConsultaMs
-          : 0,
-    };
-  } catch {
-    return defecto;
-  }
-}
-
-export function guardarConfigEltoqueLocal(config: ConfigEltoqueLocal): void {
-  try {
-    localStorage.setItem(STORAGE_ELTOQUE_KEY, JSON.stringify(config));
+    localStorage.removeItem(LEGACY_ELTOQUE_STORAGE_KEY);
   } catch {
     // Ignorar si almacenamiento restringido
   }
 }
 
-export function segundosEsperaEltoque(ultimaConsultaMs: number, ahoraMs = Date.now()): number {
-  const restanteMs = ultimaConsultaMs + COOLDOWN_MS - ahoraMs;
-  if (restanteMs <= 0) return 0;
-  return Math.trunc((restanteMs + 999) / 1000);
+export function leerUltimaConsultaAutoMs(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_ULTIMA_AUTO_MS_KEY);
+    if (!raw) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
 }
 
-/**
- * Extrae todos los valores numéricos válidos (> 0) de cualquier estructura JSON sin asumir formato.
- */
-export function extraerCandidatosNumericos(
-  nodo: unknown,
-  prefijo = ''
-): CandidatoNumeroEltoque[] {
-  const resultado: CandidatoNumeroEltoque[] = [];
+export function registrarConsultaAutoMs(ahoraMs = Date.now()): void {
+  try {
+    localStorage.setItem(STORAGE_ULTIMA_AUTO_MS_KEY, String(Math.trunc(ahoraMs)));
+  } catch {
+    // Ignorar si almacenamiento restringido
+  }
+}
 
-  const visitar = (valor: unknown, ruta: string) => {
-    if (valor === null || valor === undefined) return;
-    if (typeof valor === 'number') {
-      if (!Number.isFinite(valor) || valor <= 0) return;
-      const texto = String(valor);
-      const centavos = parsearTextoACentavos(texto);
-      if (centavos > 0) {
-        resultado.push({ ruta: ruta || 'valor', valorTexto: texto, centavos });
-      }
-      return;
-    }
-    if (typeof valor === 'string') {
-      const limpio = valor.trim();
-      if (!/^\d+([.,]\d{1,4})?$/.test(limpio)) return;
-      const centavos = parsearTextoACentavos(limpio);
-      if (centavos > 0) {
-        resultado.push({ ruta: ruta || 'valor', valorTexto: limpio, centavos });
-      }
-      return;
-    }
-    if (Array.isArray(valor)) {
-      valor.forEach((item, idx) => visitar(item, `${ruta}[${idx}]`));
-      return;
-    }
-    if (typeof valor === 'object') {
-      for (const [k, v] of Object.entries(valor as Record<string, unknown>)) {
-        visitar(v, ruta ? `${ruta}.${k}` : k);
-      }
-    }
-  };
-
-  visitar(nodo, prefijo);
-  return resultado;
+export function puedeConsultarTasasAutomaticamente(ahoraMs = Date.now()): boolean {
+  const ultima = leerUltimaConsultaAutoMs();
+  return ahoraMs - ultima >= INTERVALO_AUTO_CONSULTA_MS;
 }
 
 export function validarTasaNumericaPositivaCentavos(
@@ -139,128 +77,143 @@ export function validarTasaNumericaPositivaCentavos(
   return entero;
 }
 
-export async function consultarTasasEltoque(params: {
-  token: string;
-  parametros: string;
-}): Promise<ResultadoConsultaEltoque> {
-  if (!ELTOQUE_ENDPOINT.startsWith('https://')) {
-    return {
-      ok: false,
-      esCors: false,
-      mensaje: 'La dirección de consulta debe empezar por https://.',
-    };
+function numeroWorkerACentavos(valor: unknown, claveApi: string): number {
+  if (typeof valor !== 'number' || !Number.isFinite(valor) || valor <= 0) {
+    throw new Error(`Valor inválido o faltante para ${claveApi}.`);
   }
-
-  const tokenLimpio = params.token.trim();
-  if (!tokenLimpio) {
-    return {
-      ok: false,
-      esCors: false,
-      mensaje: 'Escribe tu token de elTOQUE antes de consultar.',
-    };
+  const texto = valor.toFixed(2);
+  const centavos = parsearTextoACentavos(texto);
+  if (centavos <= 0) {
+    throw new Error(`La tasa para ${claveApi} debe ser mayor que cero.`);
   }
+  return centavos;
+}
 
+/**
+ * Consulta GET sin cabeceras especiales y sin token al worker oficial,
+ * mapeando únicamente USD -> USD, ECU -> EUR y MLC -> MLC.
+ */
+export async function consultarTasasWorker(): Promise<ResultadoConsultaWorker> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return {
-      ok: false,
-      esCors: false,
-      mensaje: 'Sin conexión a internet. Se mantiene la última tasa guardada.',
-    };
+    return { ok: false, mensaje: 'Sin conexión a internet.' };
   }
-
-  const queryLimpia = params.parametros.trim().replace(/^\?+/, '');
-  const url = queryLimpia ? `${ELTOQUE_ENDPOINT}?${queryLimpia}` : ELTOQUE_ENDPOINT;
 
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
 
   try {
-    const resp = await fetch(url, {
+    const resp = await fetch(TASAS_WORKER_ENDPOINT, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${tokenLimpio}`,
-        Accept: 'application/json',
-      },
+      cache: 'no-store',
       signal: controller.signal,
     });
 
-    if (resp.status === 401 || resp.status === 403) {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: `Token rechazado por elTOQUE (HTTP ${resp.status}). Revisa tu token.`,
-      };
-    }
-
-    if (resp.status === 429) {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: 'Límite de consultas superado en elTOQUE (HTTP 429). Intenta más tarde.',
-      };
-    }
-
     if (!resp.ok) {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: `Error del servidor elTOQUE (HTTP ${resp.status}).`,
-      };
+      return { ok: false, mensaje: `Error HTTP ${resp.status}.` };
     }
 
-    const texto = await resp.text();
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(texto);
-    } catch {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: 'La respuesta de elTOQUE no es un JSON válido.',
-      };
+    const data = (await resp.json()) as {
+      tasas?: Record<string, unknown>;
+    } | null;
+
+    if (!data || typeof data !== 'object' || !data.tasas || typeof data.tasas !== 'object') {
+      return { ok: false, mensaje: 'Respuesta sin objeto de tasas válido.' };
     }
 
-    const candidatos = extraerCandidatosNumericos(rawJson);
-    if (candidatos.length === 0) {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: 'La respuesta JSON de elTOQUE no contiene valores numéricos mayores que cero.',
-      };
-    }
+    const usdCentavos = numeroWorkerACentavos(data.tasas.USD, 'USD');
+    const eurCentavos = numeroWorkerACentavos(data.tasas.ECU, 'ECU');
+    const mlcCentavos = numeroWorkerACentavos(data.tasas.MLC, 'MLC');
 
     return {
       ok: true,
-      candidatos,
-      rawJson,
-      consultadoEnIso: new Date().toISOString(),
+      tasas: {
+        CUP: 100,
+        USD: usdCentavos,
+        EUR: eurCentavos,
+        MLC: mlcCentavos,
+      },
+      actualizadoEnIso: new Date().toISOString(),
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
-      return {
-        ok: false,
-        esCors: false,
-        mensaje: 'Tiempo de espera agotado (20 segundos). Se mantiene la última tasa guardada.',
-      };
-    }
-    const onlineAhora = typeof navigator === 'undefined' ? true : navigator.onLine;
-    if (err instanceof TypeError && onlineAhora) {
-      return {
-        ok: false,
-        esCors: true,
-        mensaje:
-          'Bloqueo CORS: el servidor tasas.eltoque.com no permite llamadas directas desde este navegador. Actualiza las tasas manualmente abajo; se mantiene la última tasa guardada.',
-      };
+      return { ok: false, mensaje: 'Tiempo de espera agotado (10 s).' };
     }
     return {
       ok: false,
-      esCors: false,
-      mensaje:
-        err instanceof Error
-          ? `Fallo al consultar elTOQUE: ${err.message}`
-          : 'No se pudo conectar con elTOQUE.',
+      mensaje: err instanceof Error ? err.message : 'No se pudo obtener la tasa.',
     };
   } finally {
     window.clearTimeout(timeoutId);
   }
+}
+
+export interface EstadoTasaMoneda {
+  moneda: MonedaDivisa;
+  valorCentavos: number;
+  fuente: DetalleTasaMoneda['fuente'] | null;
+  actualizadoEn: string | null;
+}
+
+/**
+ * Devuelve el estado de una divisa. Si fue guardada antes de existir tasas_detalle,
+ * se trata estrictamente como "sin fecha" sin modificar ni borrar el valor guardado.
+ */
+export function obtenerEstadoTasaMoneda(
+  config: Configuracion,
+  moneda: MonedaDivisa
+): EstadoTasaMoneda {
+  const detalle = config.tasas_detalle?.[moneda];
+  const isoValido =
+    detalle &&
+    typeof detalle.actualizado_en === 'string' &&
+    Number.isFinite(Date.parse(detalle.actualizado_en))
+      ? detalle.actualizado_en
+      : null;
+
+  return {
+    moneda,
+    valorCentavos: config.tasas_actuales[moneda],
+    fuente: isoValido && detalle ? detalle.fuente : null,
+    actualizadoEn: isoValido,
+  };
+}
+
+export function esTasaViejaOSinFecha(
+  config: Configuracion,
+  ahoraMs = Date.now()
+): boolean {
+  for (const moneda of MONEDAS_DIVISA) {
+    const estado = obtenerEstadoTasaMoneda(config, moneda);
+    if (!estado.actualizadoEn) return true;
+    const ms = Date.parse(estado.actualizadoEn);
+    if (!Number.isFinite(ms)) return true;
+    if (ahoraMs - ms > HORAS_TASA_VIEJA_MS) return true;
+  }
+  return false;
+}
+
+export function formatearFechaHoraTasa(iso: string | null): string {
+  if (!iso) return 'sin fecha';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 'sin fecha';
+  return new Date(ms).toLocaleString('es-ES', {
+    dateStyle: 'short',
+    timeStyle: 'short',
+  });
+}
+
+export function obtenerTextoUltimaFechaTasas(config: Configuracion | null | undefined): string {
+  if (!config) return 'sin fecha';
+  let masRecienteMs = -1;
+  let masRecienteIso: string | null = null;
+  for (const moneda of MONEDAS_DIVISA) {
+    const estado = obtenerEstadoTasaMoneda(config, moneda);
+    if (!estado.actualizadoEn) continue;
+    const ms = Date.parse(estado.actualizadoEn);
+    if (Number.isFinite(ms) && ms > masRecienteMs) {
+      masRecienteMs = ms;
+      masRecienteIso = estado.actualizadoEn;
+    }
+  }
+  return formatearFechaHoraTasa(masRecienteIso);
 }

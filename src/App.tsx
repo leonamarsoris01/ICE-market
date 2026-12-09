@@ -9,13 +9,15 @@ import {
   Lock,
   Moon,
   ReceiptText,
+  RefreshCw,
   Settings,
   ShoppingCart,
   Sun,
   Wallet,
   WifiOff,
+  X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AjustesRespaldoView } from './components/AjustesRespaldoView';
 import { CajaView } from './components/CajaView';
 import { HistorialVentasView } from './components/HistorialVentasView';
@@ -24,10 +26,22 @@ import { PinLockScreen } from './components/PinLockScreen';
 import { PreciosVendedorView } from './components/PreciosVendedorView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { VentaRapidaView } from './components/VentaRapidaView';
-import { cargarEstadoCompleto, type SnapshotEstadoApp } from './db/indexedDb';
+import {
+  actualizarTasasAutomaticas,
+  cargarEstadoCompleto,
+  type SnapshotEstadoApp,
+} from './db/indexedDb';
 import { useOnlineStatus } from './hooks/usePWA';
 import { calcularLotesPorProducto, calcularStockPorProducto } from './lib/calculos';
 import { obtenerFechaHoraLocal } from './lib/dinero';
+import {
+  consultarTasasWorker,
+  esTasaViejaOSinFecha,
+  limpiarTokenEltoqueLegacy,
+  obtenerTextoUltimaFechaTasas,
+  puedeConsultarTasasAutomaticamente,
+  registrarConsultaAutoMs,
+} from './lib/eltoque';
 import type { UsuarioSesion } from './types/modelo';
 
 type PestanaDueno = 'VENDER' | 'VENTAS' | 'STOCK' | 'CAJA' | 'AJUSTES';
@@ -48,7 +62,39 @@ export default function App() {
     }
   });
 
+  const [ahoraMs, setAhoraMs] = useState<number>(() => Date.now());
+  const [actualizandoTasas, setActualizandoTasas] = useState(false);
+  const [avisoTasa, setAvisoTasa] = useState<{ tipo: 'ok' | 'aviso'; texto: string } | null>(null);
+  const [enfocarManualNonce, setEnfocarManualNonce] = useState(0);
+  const [avisoSoloDuenoManual, setAvisoSoloDuenoManual] = useState(false);
+
+  const estadoRef = useRef<SnapshotEstadoApp | null>(null);
+  estadoRef.current = estado;
+  const usuarioRef = useRef<UsuarioSesion | null>(null);
+  usuarioRef.current = usuario;
+  const actualizandoRef = useRef(false);
+  const autoInicioHechoRef = useRef(false);
+
   const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    limpiarTokenEltoqueLegacy();
+  }, []);
+
+  useEffect(() => {
+    const recalcular = () => setAhoraMs(Date.now());
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        recalcular();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', recalcular);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', recalcular);
+    };
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -68,6 +114,7 @@ export default function App() {
     try {
       const snap = await cargarEstadoCompleto();
       setEstado(snap);
+      setAhoraMs(Date.now());
       setErrorCarga(null);
     } catch (err) {
       setErrorCarga(err instanceof Error ? err.message : 'Error al abrir la base de datos local.');
@@ -79,6 +126,62 @@ export default function App() {
   useEffect(() => {
     void refrescarEstado();
   }, [refrescarEstado]);
+
+  const ejecutarActualizacionTasas = useCallback(
+    async (esAutomatica: boolean) => {
+      if (actualizandoRef.current) return;
+      if (esAutomatica) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+        if (!puedeConsultarTasasAutomaticamente()) return;
+      }
+
+      actualizandoRef.current = true;
+      setActualizandoTasas(true);
+      registrarConsultaAutoMs();
+
+      try {
+        const res = await consultarTasasWorker();
+        if (res.ok) {
+          await actualizarTasasAutomaticas({
+            tasas: res.tasas,
+            actualizadoEnIso: res.actualizadoEnIso,
+            usuario: usuarioRef.current,
+          });
+          await refrescarEstado();
+          setAhoraMs(Date.now());
+          setAvisoTasa({ tipo: 'ok', texto: 'Tasa actualizada desde elTOQUE' });
+        } else {
+          const fechaTexto = obtenerTextoUltimaFechaTasas(estadoRef.current?.configuracion);
+          setAvisoTasa({
+            tipo: 'aviso',
+            texto: `No se pudo actualizar la tasa. Usando la última guardada (${fechaTexto})`,
+          });
+        }
+      } catch {
+        const fechaTexto = obtenerTextoUltimaFechaTasas(estadoRef.current?.configuracion);
+        setAvisoTasa({
+          tipo: 'aviso',
+          texto: `No se pudo actualizar la tasa. Usando la última guardada (${fechaTexto})`,
+        });
+      } finally {
+        actualizandoRef.current = false;
+        setActualizandoTasas(false);
+      }
+    },
+    [refrescarEstado]
+  );
+
+  useEffect(() => {
+    if (!cargando && estado && !autoInicioHechoRef.current) {
+      autoInicioHechoRef.current = true;
+      void ejecutarActualizacionTasas(true);
+    }
+  }, [cargando, estado, ejecutarActualizacionTasas]);
+
+  const alertaTasaVieja = useMemo(() => {
+    if (!estado) return false;
+    return esTasaViejaOSinFecha(estado.configuracion, ahoraMs);
+  }, [estado, ahoraMs]);
 
   const alertaRespaldo24h = useMemo(() => {
     if (!estado) return false;
@@ -202,6 +305,68 @@ export default function App() {
         </div>
       </header>
 
+      {/* Alerta no bloqueante si la tasa tiene más de 24h o no tiene fecha */}
+      {alertaTasaVieja && (
+        <div
+          role="status"
+          className="shrink-0 bg-amber-100 dark:bg-amber-950/80 border-b border-amber-300 dark:border-amber-800 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+        >
+          <div className="flex items-start sm:items-center gap-1.5 text-xs font-bold text-amber-950 dark:text-amber-100 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400 mt-0.5 sm:mt-0" />
+            <span>
+              Atención: la tasa tiene más de 24 horas o no tiene fecha. Los precios pueden estar mal.
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={actualizandoTasas}
+              onClick={() => void ejecutarActualizacionTasas(false)}
+              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-700 dark:bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${actualizandoTasas ? 'animate-spin' : ''}`} />
+              <span>{actualizandoTasas ? 'Actualizando...' : 'Actualizar ahora'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (esDueno) {
+                  setTabDueno('AJUSTES');
+                  setEnfocarManualNonce((n) => n + 1);
+                } else {
+                  setAvisoSoloDuenoManual(true);
+                }
+              }}
+              className="min-h-[34px] rounded-lg border border-amber-700/40 dark:border-amber-500/40 bg-white/80 dark:bg-slate-900 px-2.5 py-1 text-xs font-bold text-amber-950 dark:text-amber-200 whitespace-nowrap"
+            >
+              Poner manual
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Aviso corto del resultado de actualización de tasa */}
+      {avisoTasa && (
+        <div
+          role="status"
+          className={`shrink-0 border-b px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-semibold ${
+            avisoTasa.tipo === 'ok'
+              ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200'
+              : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          <span className="min-w-0 break-words">{avisoTasa.texto}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoTasa(null)}
+            aria-label="Cerrar aviso de tasa"
+            className="shrink-0 p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Aviso si hace > 24 h sin respaldo completo */}
       {esDueno && alertaRespaldo24h && tabDueno !== 'AJUSTES' && (
         <div className="shrink-0 bg-amber-100 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-900 px-3 py-1.5 flex items-center justify-between gap-2">
@@ -273,6 +438,9 @@ export default function App() {
                 ventaItems={estado.ventaItems}
                 usuario={usuario}
                 alertaRespaldo24h={alertaRespaldo24h}
+                actualizandoTasas={actualizandoTasas}
+                onActualizarTasaAhora={() => ejecutarActualizacionTasas(false)}
+                enfocarManualNonce={enfocarManualNonce}
                 onRefrescar={refrescarEstado}
               />
             )}
@@ -369,6 +537,43 @@ export default function App() {
           </div>
         )}
       </nav>
+
+      {/* Aviso si un Vendedor pulsa Poner manual */}
+      {avisoSoloDuenoManual && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Tasa manual (solo Dueño)
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Solo el Dueño con su PIN puede modificar la tasa manual. Puedes seguir vendiendo o cambiar de usuario.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setAvisoSoloDuenoManual(false)}
+                className="min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                Seguir vendiendo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAvisoSoloDuenoManual(false);
+                  setUsuario(null);
+                }}
+                className="min-h-[44px] rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white"
+              >
+                PIN de Dueño
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

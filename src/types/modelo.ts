@@ -35,11 +35,24 @@ export interface UsuarioSesion {
   rol: RolUsuario;
 }
 
+export type FuenteTasa = 'elTOQUE' | 'Manual';
+
+export interface DetalleTasaMoneda {
+  valor_centavos: number;
+  fuente: FuenteTasa;
+  actualizado_en: string; // ISO según reloj del teléfono
+}
+
+export type TasasDetallePorMoneda = Partial<
+  Record<'USD' | 'EUR' | 'MLC', DetalleTasaMoneda>
+>;
+
 export interface Configuracion {
   id: 'global';
   nombre_mercado: string;
   moneda_principal: Moneda;
   tasas_actuales: TasasSnapshot;
+  tasas_detalle?: TasasDetallePorMoneda;
   siguiente_folio_venta: number;
   permitir_venta_sin_stock: boolean;
   dias_alerta_vencimiento: number;

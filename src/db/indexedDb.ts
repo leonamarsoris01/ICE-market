@@ -32,6 +32,7 @@ import type {
   RespaldoCompletoJSON,
   RespaldoLog,
   RolUsuario,
+  TasasDetallePorMoneda,
   TasasSnapshot,
   TipoExtraccionCaja,
   TipoMovimientoCaja,
@@ -1575,6 +1576,7 @@ export async function actualizarConfiguracionYTasas(params: {
   dias_alerta_vencimiento: number;
   tasas: TasasSnapshot;
   marcarTasaActualizada?: boolean;
+  forzarManualTodas?: boolean;
   usuario: UsuarioSesion;
 }): Promise<void> {
   if (params.usuario.rol !== 'DUENO') {
@@ -1589,8 +1591,10 @@ export async function actualizarConfiguracionYTasas(params: {
   if (!actual) throw new Error('Configuración no encontrada.');
 
   const { fecha, hora, iso } = obtenerFechaHoraLocal();
-  const monedasACheck: Moneda[] = ['USD', 'EUR', 'MLC'];
+  const monedasACheck: Array<'USD' | 'EUR' | 'MLC'> = ['USD', 'EUR', 'MLC'];
+  const detalleNuevo: TasasDetallePorMoneda = { ...(actual.tasas_detalle ?? {}) };
   let huboCambioTasa = false;
+
   for (const m of monedasACheck) {
     const anterior = actual.tasas_actuales[m];
     const nueva = Math.trunc(params.tasas[m]);
@@ -1609,6 +1613,13 @@ export async function actualizarConfiguracionYTasas(params: {
         usuario_nombre: params.usuario.nombre,
       } satisfies HistorialTasa);
     }
+    if (anterior !== nueva || params.forzarManualTodas || params.marcarTasaActualizada) {
+      detalleNuevo[m] = {
+        valor_centavos: nueva,
+        fuente: 'Manual',
+        actualizado_en: iso,
+      };
+    }
   }
 
   configStore.put({
@@ -1622,11 +1633,77 @@ export async function actualizarConfiguracionYTasas(params: {
       EUR: Math.trunc(params.tasas.EUR),
       MLC: Math.trunc(params.tasas.MLC),
     },
+    tasas_detalle: detalleNuevo,
     ultima_tasa_actualizada_en:
       huboCambioTasa || params.marcarTasaActualizada
         ? iso
         : (actual.ultima_tasa_actualizada_en ?? actual.actualizado_en),
     actualizado_en: iso,
+  });
+
+  await txDone(tx);
+}
+
+export async function actualizarTasasAutomaticas(params: {
+  tasas: TasasSnapshot;
+  actualizadoEnIso: string;
+  usuario?: UsuarioSesion | null;
+}): Promise<void> {
+  const db = await abrirDB();
+  const tx = db.transaction([STORES.CONFIGURACION, STORES.HISTORIAL_TASAS], 'readwrite');
+  const configStore = tx.objectStore(STORES.CONFIGURACION);
+  const histStore = tx.objectStore(STORES.HISTORIAL_TASAS);
+  const actual = await reqToPromise<Configuracion | undefined>(configStore.get('global'));
+  if (!actual) throw new Error('Configuración no encontrada.');
+
+  const ahoraIso = params.actualizadoEnIso || new Date().toISOString();
+  const parsedDate = new Date(ahoraIso);
+  const { fecha, hora } = obtenerFechaHoraLocal(
+    Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate
+  );
+
+  const monedasACheck: Array<'USD' | 'EUR' | 'MLC'> = ['USD', 'EUR', 'MLC'];
+  const detalleNuevo: TasasDetallePorMoneda = { ...(actual.tasas_detalle ?? {}) };
+
+  for (const m of monedasACheck) {
+    const anterior = actual.tasas_actuales[m];
+    const nueva = Math.trunc(params.tasas[m]);
+    if (!Number.isFinite(nueva) || nueva <= 0) {
+      throw new Error(`La tasa automática para ${m} debe ser mayor que cero.`);
+    }
+    if (anterior !== nueva) {
+      histStore.put({
+        id: generarId(),
+        moneda: m,
+        tasa_anterior_cup_centavos: anterior,
+        tasa_nueva_cup_centavos: nueva,
+        fecha,
+        hora,
+        creado_en: ahoraIso,
+        usuario_id: params.usuario?.id ?? 'sistema-eltoque',
+        usuario_nombre: params.usuario?.nombre
+          ? `${params.usuario.nombre} (elTOQUE)`
+          : 'elTOQUE (automático)',
+      } satisfies HistorialTasa);
+    }
+    detalleNuevo[m] = {
+      valor_centavos: nueva,
+      fuente: 'elTOQUE',
+      actualizado_en: ahoraIso,
+    };
+  }
+
+  configStore.put({
+    ...actual,
+    tasas_actuales: {
+      CUP: 100,
+      USD: Math.trunc(params.tasas.USD),
+      EUR: Math.trunc(params.tasas.EUR),
+      MLC: Math.trunc(params.tasas.MLC),
+    },
+    tasas_detalle: detalleNuevo,
+    ultima_tasa_actualizada_en: ahoraIso,
+    actualizado_en: ahoraIso,
   });
 
   await txDone(tx);

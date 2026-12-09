@@ -37,13 +37,10 @@ import {
   parsearTextoACentavos,
 } from '../lib/dinero';
 import {
-  consultarTasasEltoque,
-  guardarConfigEltoqueLocal,
-  leerConfigEltoqueLocal,
-  segundosEsperaEltoque,
+  formatearFechaHoraTasa,
+  MONEDAS_DIVISA,
+  obtenerEstadoTasaMoneda,
   validarTasaNumericaPositivaCentavos,
-  type CandidatoNumeroEltoque,
-  type ConfigEltoqueLocal,
 } from '../lib/eltoque';
 import {
   evaluarProductoPrecioSugerido,
@@ -79,6 +76,9 @@ interface AjustesRespaldoViewProps {
   ventaItems: VentaItem[];
   usuario: UsuarioSesion;
   alertaRespaldo24h: boolean;
+  actualizandoTasas: boolean;
+  onActualizarTasaAhora: () => Promise<void>;
+  enfocarManualNonce?: number;
   onRefrescar: () => Promise<void>;
 }
 
@@ -139,9 +139,13 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   ventaItems,
   usuario,
   alertaRespaldo24h,
+  actualizandoTasas,
+  onActualizarTasaAhora,
+  enfocarManualNonce = 0,
   onRefrescar,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const tasasFormRef = useRef<HTMLFormElement | null>(null);
 
   const [nombreMercado, setNombreMercado] = useState(configuracion.nombre_mercado);
   const [permitirSinStock, setPermitirSinStock] = useState(configuracion.permitir_venta_sin_stock);
@@ -184,22 +188,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   // Borrar productos de ejemplo (doble confirmación)
   const [pasoBorrarEjemplo, setPasoBorrarEjemplo] = useState<null | 1 | 2>(null);
 
-  // elTOQUE (token, parámetros y mapeo SOLO en localStorage)
-  const [eltoqueLocal, setEltoqueLocal] = useState<ConfigEltoqueLocal>(() =>
-    leerConfigEltoqueLocal()
-  );
-  const [mostrarTokenEltoque, setMostrarTokenEltoque] = useState(false);
-  const [consultandoEltoque, setConsultandoEltoque] = useState(false);
-  const [segundosCooldown, setSegundosCooldown] = useState<number>(() =>
-    segundosEsperaEltoque(leerConfigEltoqueLocal().ultimaConsultaMs)
-  );
-  const [errorEltoque, setErrorEltoque] = useState<{
-    mensaje: string;
-    esCors: boolean;
-  } | null>(null);
-  const [candidatosEltoque, setCandidatosEltoque] = useState<CandidatoNumeroEltoque[]>([]);
   const [confirmCambioTasa15, setConfirmCambioTasa15] = useState<{
-    origen: 'MANUAL' | 'ELTOQUE';
     tasasNuevas: TasasSnapshot;
     nombreMercado: string;
     permitirSinStock: boolean;
@@ -237,16 +226,20 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   const [procesando, setProcesando] = useState(false);
 
   useEffect(() => {
-    const restantes = segundosEsperaEltoque(eltoqueLocal.ultimaConsultaMs);
-    setSegundosCooldown(restantes);
-    if (restantes <= 0) return;
-    const id = window.setInterval(() => {
-      const s = segundosEsperaEltoque(eltoqueLocal.ultimaConsultaMs);
-      setSegundosCooldown(s);
-      if (s <= 0) window.clearInterval(id);
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [eltoqueLocal.ultimaConsultaMs]);
+    setTasaUsd(formatearCentavos(configuracion.tasas_actuales.USD, false).replace(/,/g, ''));
+    setTasaEur(formatearCentavos(configuracion.tasas_actuales.EUR, false).replace(/,/g, ''));
+    setTasaMlc(formatearCentavos(configuracion.tasas_actuales.MLC, false).replace(/,/g, ''));
+  }, [
+    configuracion.tasas_actuales.USD,
+    configuracion.tasas_actuales.EUR,
+    configuracion.tasas_actuales.MLC,
+  ]);
+
+  useEffect(() => {
+    if (enfocarManualNonce > 0) {
+      tasasFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [enfocarManualNonce]);
 
   const saldosPorMoneda = useMemo(
     () =>
@@ -285,13 +278,10 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     [productos]
   );
 
-  const fechaUltimaTasaGuardada = useMemo(() => {
-    const iso =
-      configuracion.ultima_tasa_actualizada_en ??
-      historialTasas[0]?.creado_en ??
-      configuracion.actualizado_en;
-    return iso ? new Date(iso).toLocaleString('es-ES') : 'Sin fecha registrada';
-  }, [configuracion.ultima_tasa_actualizada_en, configuracion.actualizado_en, historialTasas]);
+  const detallesTasas = useMemo(
+    () => MONEDAS_DIVISA.map((m) => obtenerEstadoTasaMoneda(configuracion, m)),
+    [configuracion]
+  );
 
   const paramsPreciosGuardados = obtenerParametrosPrecios(configuracion);
   const reglasPreciosValidas =
@@ -331,6 +321,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     permitirSinStock: boolean;
     diasAlerta: number;
     marcarTasaActualizada: boolean;
+    forzarManualTodas?: boolean;
     mensajeExito: string;
   }) => {
     await actualizarConfiguracionYTasas({
@@ -339,6 +330,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
       dias_alerta_vencimiento: params.diasAlerta,
       tasas: params.tasas,
       marcarTasaActualizada: params.marcarTasaActualizada,
+      forzarManualTodas: params.forzarManualTodas,
       usuario,
     });
     setTasaUsd(formatearCentavos(params.tasas.USD, false).replace(/,/g, ''));
@@ -362,7 +354,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
       const cambiosGrandes = detectarCambiosMayores15(tasasNuevas);
       if (cambiosGrandes.length > 0) {
         setConfirmCambioTasa15({
-          origen: 'MANUAL',
           tasasNuevas,
           nombreMercado,
           permitirSinStock,
@@ -372,93 +363,13 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         return;
       }
 
-      setProcesando(true);
-      await aplicarGuardadoTasas({
-        tasas: tasasNuevas,
-        nombreMercado,
-        permitirSinStock,
-        diasAlerta: diasParsed,
-        marcarTasaActualizada: true,
-        mensajeExito: 'Tasas y ajustes guardados. Las operaciones anteriores no se alteran.',
-      });
-    } catch (err) {
-      mostrarErr(err);
-    } finally {
-      setProcesando(false);
-    }
-  };
-
-  const actualizarConfigEltoque = (parcial: Partial<ConfigEltoqueLocal>) => {
-    const siguiente: ConfigEltoqueLocal = {
-      ...eltoqueLocal,
-      ...parcial,
-      mapeo: parcial.mapeo ? parcial.mapeo : eltoqueLocal.mapeo,
-    };
-    setEltoqueLocal(siguiente);
-    guardarConfigEltoqueLocal(siguiente);
-  };
-
-  const manejarConsultaEltoque = async () => {
-    if (consultandoEltoque || segundosCooldown > 0) return;
-    setMensaje(null);
-    setErrorEltoque(null);
-
-    const ahora = Date.now();
-    actualizarConfigEltoque({ ultimaConsultaMs: ahora });
-    setConsultandoEltoque(true);
-
-    try {
-      const res = await consultarTasasEltoque({
-        token: eltoqueLocal.token,
-        parametros: eltoqueLocal.parametros,
-      });
-      if (!res.ok) {
-        setErrorEltoque({ mensaje: res.mensaje, esCors: res.esCors });
-        return;
-      }
-      setCandidatosEltoque(res.candidatos);
-      mostrarOk(
-        `Respuesta recibida de elTOQUE (${res.candidatos.length} valores numéricos). Elige cuál corresponde a USD, EUR y MLC.`
-      );
-    } finally {
-      setConsultandoEltoque(false);
-    }
-  };
-
-  const aplicarTasasDesdeEltoque = async () => {
-    setMensaje(null);
-    try {
-      const encontrarValor = (ruta: string | null, moneda: 'USD' | 'EUR' | 'MLC') => {
-        if (!ruta) {
-          throw new Error(`Selecciona qué valor de elTOQUE corresponde a ${moneda}.`);
-        }
-        const cand = candidatosEltoque.find((c) => c.ruta === ruta);
-        if (!cand) {
-          throw new Error(`El campo seleccionado para ${moneda} no vino en esta consulta.`);
-        }
-        return validarTasaNumericaPositivaCentavos(cand.centavos, moneda);
-      };
-
-      const tasasNuevas: TasasSnapshot = {
-        CUP: 100,
-        USD: encontrarValor(eltoqueLocal.mapeo.USD, 'USD'),
-        EUR: encontrarValor(eltoqueLocal.mapeo.EUR, 'EUR'),
-        MLC: encontrarValor(eltoqueLocal.mapeo.MLC, 'MLC'),
-      };
-
-      const diasParsed = parseInt(diasAlerta || '15', 10) || 15;
-      const cambiosGrandes = detectarCambiosMayores15(tasasNuevas);
-      if (cambiosGrandes.length > 0) {
-        setConfirmCambioTasa15({
-          origen: 'ELTOQUE',
-          tasasNuevas,
-          nombreMercado,
-          permitirSinStock,
-          diasAlerta: diasParsed,
-          cambiosGrandes,
-        });
-        return;
-      }
+      const cambioSoloNegocio =
+        tasasNuevas.USD === configuracion.tasas_actuales.USD &&
+        tasasNuevas.EUR === configuracion.tasas_actuales.EUR &&
+        tasasNuevas.MLC === configuracion.tasas_actuales.MLC &&
+        (nombreMercado.trim() !== configuracion.nombre_mercado ||
+          permitirSinStock !== configuracion.permitir_venta_sin_stock ||
+          diasParsed !== configuracion.dias_alerta_vencimiento);
 
       setProcesando(true);
       await aplicarGuardadoTasas({
@@ -466,8 +377,11 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         nombreMercado,
         permitirSinStock,
         diasAlerta: diasParsed,
-        marcarTasaActualizada: true,
-        mensajeExito: 'Tasas actualizadas desde elTOQUE y guardadas en el historial.',
+        marcarTasaActualizada: !cambioSoloNegocio,
+        forzarManualTodas: !cambioSoloNegocio,
+        mensajeExito: cambioSoloNegocio
+          ? 'Ajustes del mercado guardados.'
+          : 'Tasas manuales guardadas. Las operaciones anteriores no se alteran.',
       });
     } catch (err) {
       mostrarErr(err);
@@ -487,10 +401,8 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         permitirSinStock: confirmCambioTasa15.permitirSinStock,
         diasAlerta: confirmCambioTasa15.diasAlerta,
         marcarTasaActualizada: true,
-        mensajeExito:
-          confirmCambioTasa15.origen === 'ELTOQUE'
-            ? 'Tasas de elTOQUE confirmadas y guardadas en el historial.'
-            : 'Tasas y ajustes guardados tras confirmar variación >15%.',
+        forzarManualTodas: true,
+        mensajeExito: 'Tasas manuales y ajustes guardados tras confirmar variación >15%.',
       });
       setConfirmCambioTasa15(null);
     } catch (err) {
@@ -1123,6 +1035,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
 
       {/* Tasas y negocio */}
       <form
+        ref={tasasFormRef}
         onSubmit={guardarTasasYNegocio}
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3"
       >
@@ -1131,8 +1044,53 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
             Tasas de cambio (en CUP) y alertas
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Solo aplican a ventas nuevas. Nunca alteran operaciones pasadas.
+            Solo aplican a ventas nuevas. Nunca alteran operaciones pasadas ni precios ya aprobados.
           </p>
+        </div>
+
+        {/* Estado actual de cada tasa: valor, fuente y fecha/hora */}
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {detallesTasas.map((est) => (
+              <div
+                key={est.moneda}
+                className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 space-y-0.5"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-extrabold text-slate-500 dark:text-slate-400">
+                    {est.moneda}
+                  </span>
+                  <span
+                    className={`text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                      est.fuente === 'elTOQUE'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                        : est.fuente === 'Manual'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                          : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    {est.fuente ?? 'Sin fuente'}
+                  </span>
+                </div>
+                <p className="text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                  {formatearCentavos(est.valorCentavos, false)} CUP
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {est.actualizadoEn ? formatearFechaHoraTasa(est.actualizadoEn) : 'sin fecha'}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            disabled={actualizandoTasas || procesando}
+            onClick={() => void onActualizarTasaAhora()}
+            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${actualizandoTasas ? 'animate-spin' : ''}`} />
+            <span>{actualizandoTasas ? 'Actualizando tasa...' : 'Actualizar tasa ahora'}</span>
+          </button>
         </div>
 
         <div className="grid grid-cols-3 gap-2">
@@ -1161,42 +1119,47 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
-          <div className="min-w-0">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
-              1 USD (CUP)
-            </label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={tasaUsd}
-              onChange={(e) => setTasaUsd(e.target.value)}
-              className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
-            />
-          </div>
-          <div className="min-w-0">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
-              1 EUR (CUP)
-            </label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={tasaEur}
-              onChange={(e) => setTasaEur(e.target.value)}
-              className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
-            />
-          </div>
-          <div className="min-w-0">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
-              1 MLC (CUP)
-            </label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={tasaMlc}
-              onChange={(e) => setTasaMlc(e.target.value)}
-              className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
-            />
+        <div className="space-y-1.5">
+          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+            Tasa manual (respaldo)
+          </p>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="min-w-0">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
+                1 USD (CUP)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={tasaUsd}
+                onChange={(e) => setTasaUsd(e.target.value)}
+                className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="min-w-0">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
+                1 EUR (CUP)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={tasaEur}
+                onChange={(e) => setTasaEur(e.target.value)}
+                className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="min-w-0">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1 truncate">
+                1 MLC (CUP)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={tasaMlc}
+                onChange={(e) => setTasaMlc(e.target.value)}
+                className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
           </div>
         </div>
 
@@ -1213,9 +1176,9 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         <button
           type="submit"
           disabled={procesando}
-          className="w-full min-h-[48px] rounded-xl bg-slate-900 dark:bg-emerald-600 text-sm font-bold text-white"
+          className="w-full min-h-[48px] rounded-xl bg-slate-900 dark:bg-slate-800 border border-slate-700 text-sm font-bold text-white"
         >
-          Guardar tasas y ajustes
+          Guardar tasas manuales y ajustes
         </button>
 
         {historialTasas.length > 0 && (
@@ -1236,136 +1199,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </div>
         )}
       </form>
-
-      {/* Actualizar tasas desde elTOQUE (token y mapeo solo en este teléfono) */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-        <div>
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">
-            Actualizar tasas desde elTOQUE (opcional)
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            El token, los parámetros y la asignación se guardan solo en este teléfono (nunca en código, respaldos JSON ni CSV).
-          </p>
-        </div>
-
-        <div className="space-y-2">
-          <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-              Token de elTOQUE (Bearer)
-            </label>
-            <div className="flex gap-2">
-              <input
-                type={mostrarTokenEltoque ? 'text' : 'password'}
-                value={eltoqueLocal.token}
-                onChange={(e) => actualizarConfigEltoque({ token: e.target.value })}
-                placeholder="Pega tu token aquí"
-                autoComplete="off"
-                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
-              />
-              <button
-                type="button"
-                onClick={() => setMostrarTokenEltoque((v) => !v)}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 shrink-0 whitespace-nowrap"
-              >
-                {mostrarTokenEltoque ? 'Ocultar' : 'Ver'}
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-              Parámetros de consulta (query string)
-            </label>
-            <input
-              type="text"
-              value={eltoqueLocal.parametros}
-              onChange={(e) => actualizarConfigEltoque({ parametros: e.target.value })}
-              placeholder="Ej. date_from=2026-12-01&date_to=2026-12-09"
-              className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
-            />
-          </div>
-
-          <button
-            type="button"
-            disabled={consultandoEltoque || segundosCooldown > 0 || procesando}
-            onClick={() => void manejarConsultaEltoque()}
-            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-600 px-4 text-sm font-bold text-white disabled:opacity-50"
-          >
-            <RefreshCw className={`h-4 w-4 ${consultandoEltoque ? 'animate-spin' : ''}`} />
-            <span>
-              {consultandoEltoque
-                ? 'Consultando elTOQUE (máx. 20 s)...'
-                : segundosCooldown > 0
-                  ? `Actualizar desde elTOQUE (espera ${segundosCooldown} s)`
-                  : 'Actualizar desde elTOQUE'}
-            </span>
-          </button>
-        </div>
-
-        {errorEltoque && (
-          <div className="rounded-2xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/50 p-3.5 space-y-2">
-            <p className="text-xs font-bold text-red-700 dark:text-red-300">
-              {errorEltoque.esCors ? 'BLOQUEO CORS DETECTADO: ' : ''}
-              {errorEltoque.mensaje}
-            </p>
-            <div className="border-t border-red-200 dark:border-red-900 pt-2">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Se usa la última tasa guardada · Fecha:
-              </p>
-              <p className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tabular-nums break-words">
-                {fechaUltimaTasaGuardada}
-              </p>
-              <p className="text-xs text-slate-700 dark:text-slate-300 tabular-nums mt-1">
-                USD {formatearCentavos(configuracion.tasas_actuales.USD, false)} · EUR{' '}
-                {formatearCentavos(configuracion.tasas_actuales.EUR, false)} · MLC{' '}
-                {formatearCentavos(configuracion.tasas_actuales.MLC, false)} CUP
-              </p>
-            </div>
-          </div>
-        )}
-
-        {candidatosEltoque.length > 0 && (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-2.5">
-            <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
-              Elige qué valor de la respuesta corresponde a cada moneda:
-            </p>
-            {(['USD', 'EUR', 'MLC'] as const).map((moneda) => (
-              <div key={moneda} className="space-y-1">
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300">
-                  {moneda} (CUP)
-                </label>
-                <select
-                  value={eltoqueLocal.mapeo[moneda] ?? ''}
-                  onChange={(e) =>
-                    actualizarConfigEltoque({
-                      mapeo: {
-                        ...eltoqueLocal.mapeo,
-                        [moneda]: e.target.value || null,
-                      },
-                    })
-                  }
-                  className="w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-bold text-slate-900 dark:text-white"
-                >
-                  <option value="">-- Seleccionar valor --</option>
-                  {candidatosEltoque.map((c) => (
-                    <option key={c.ruta} value={c.ruta}>
-                      {c.ruta}: {c.valorTexto}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
-            <button
-              type="button"
-              disabled={procesando}
-              onClick={() => void aplicarTasasDesdeEltoque()}
-              className="w-full min-h-[44px] rounded-xl bg-emerald-600 text-xs font-bold text-white"
-            >
-              Aplicar tasas elegidas
-            </button>
-          </div>
-        )}
-      </section>
 
       {/* Precios sugeridos y Precios por aprobar (nunca cambian solos) */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
