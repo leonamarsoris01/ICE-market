@@ -294,6 +294,32 @@ export interface RespaldoLog {
   usuario_nombre: string;
 }
 
+export type TipoCambioHistorial = 'precio' | 'costo' | 'tasa' | 'ajuste';
+
+export type OrigenCambioHistorial =
+  | 'Manual'
+  | 'Aprobación de precio sugerido'
+  | 'Automático elTOQUE';
+
+export type RolCambioHistorial = 'Dueño' | 'Vendedor' | 'Sistema';
+
+export interface CambioHistorial {
+  id: string;
+  fecha_hora_iso: string;
+  tipo: TipoCambioHistorial;
+  objeto: string; // nombre del producto, moneda o ajuste
+  producto_id: string | null;
+  producto_nombre: string | null; // nombre tal como estaba al momento del cambio
+  valor_anterior: number; // entero (centavos para precio/costo/tasa, puntos base para ajuste)
+  valor_nuevo: number; // entero
+  moneda_anterior: Moneda | null;
+  moneda_nueva: Moneda | null;
+  escala: 'centavos' | 'bp';
+  variacion_pct_decimas: number | null; // décimas de % en entero (ej. 47 = +4,7%)
+  origen: OrigenCambioHistorial;
+  rol: RolCambioHistorial;
+}
+
 export interface RespaldoCompletoJSON {
   formato: 'BODEGA_RAPIDA_RESPALDO_V2';
   exportado_en: string;
@@ -309,6 +335,7 @@ export interface RespaldoCompletoJSON {
     movimientos_caja: MovimientoCaja[];
     cierres_caja: CierreCaja[];
     respaldos_log: RespaldoLog[];
+    historial_cambios?: CambioHistorial[];
   };
 }
 

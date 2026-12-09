@@ -27,6 +27,10 @@ import { PreciosVendedorView } from './components/PreciosVendedorView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { VentaRapidaView } from './components/VentaRapidaView';
 import {
+  cargarHistorialCambios,
+  suscribirAvisoHistorial,
+} from './db/historialDb';
+import {
   actualizarTasasAutomaticas,
   cargarEstadoCompleto,
   type SnapshotEstadoApp,
@@ -42,7 +46,7 @@ import {
   puedeConsultarTasasAutomaticamente,
   registrarConsultaAutoMs,
 } from './lib/eltoque';
-import type { UsuarioSesion } from './types/modelo';
+import type { CambioHistorial, UsuarioSesion } from './types/modelo';
 
 type PestanaDueno = 'VENDER' | 'VENTAS' | 'STOCK' | 'CAJA' | 'AJUSTES';
 type PestanaVendedor = 'VENDER' | 'PRECIOS';
@@ -65,6 +69,8 @@ export default function App() {
   const [ahoraMs, setAhoraMs] = useState<number>(() => Date.now());
   const [actualizandoTasas, setActualizandoTasas] = useState(false);
   const [avisoTasa, setAvisoTasa] = useState<{ tipo: 'ok' | 'aviso'; texto: string } | null>(null);
+  const [avisoHistorial, setAvisoHistorial] = useState<string | null>(null);
+  const [historialCambios, setHistorialCambios] = useState<CambioHistorial[]>([]);
   const [enfocarManualNonce, setEnfocarManualNonce] = useState(0);
   const [avisoSoloDuenoManual, setAvisoSoloDuenoManual] = useState(false);
 
@@ -79,6 +85,7 @@ export default function App() {
 
   useEffect(() => {
     limpiarTokenEltoqueLegacy();
+    return suscribirAvisoHistorial((msg) => setAvisoHistorial(msg));
   }, []);
 
   useEffect(() => {
@@ -112,8 +119,12 @@ export default function App() {
 
   const refrescarEstado = useCallback(async () => {
     try {
-      const snap = await cargarEstadoCompleto();
+      const [snap, hist] = await Promise.all([
+        cargarEstadoCompleto(),
+        cargarHistorialCambios().catch(() => [] as CambioHistorial[]),
+      ]);
       setEstado(snap);
+      setHistorialCambios(hist);
       setAhoraMs(Date.now());
       setErrorCarga(null);
     } catch (err) {
@@ -367,6 +378,24 @@ export default function App() {
         </div>
       )}
 
+      {/* Aviso discreto si falló el registro en el historial separado */}
+      {avisoHistorial && (
+        <div
+          role="status"
+          className="shrink-0 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-1 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300"
+        >
+          <span className="min-w-0 truncate">{avisoHistorial}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoHistorial(null)}
+            aria-label="Cerrar aviso de historial"
+            className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       {/* Aviso si hace > 24 h sin respaldo completo */}
       {esDueno && alertaRespaldo24h && tabDueno !== 'AJUSTES' && (
         <div className="shrink-0 bg-amber-100 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-900 px-3 py-1.5 flex items-center justify-between gap-2">
@@ -431,6 +460,7 @@ export default function App() {
               <AjustesRespaldoView
                 configuracion={estado.configuracion}
                 historialTasas={estado.historialTasas}
+                historialCambios={historialCambios}
                 usuarios={estado.usuarios}
                 ventas={estado.ventas}
                 movimientosCaja={estado.movimientosCaja}

@@ -16,6 +16,14 @@ import {
   formatearCentavos,
   obtenerFechaHoraLocal,
 } from '../lib/dinero';
+import { PARAMETROS_PRECIOS_DEFECTO } from '../lib/preciosSugeridos';
+import {
+  cargarHistorialCambios,
+  importarHistorialCambiosSinDuplicados,
+  registrarCambiosHistorial,
+  rolDesdeUsuario,
+  type EntradaCambioHistorial,
+} from './historialDb';
 import type {
   CierreCaja,
   Configuracion,
@@ -1104,6 +1112,53 @@ export async function guardarProducto(params: {
   }
 
   await txDone(tx);
+
+  if (existente) {
+    const entradas: EntradaCambioHistorial[] = [];
+    const rol = rolDesdeUsuario(params.usuario);
+    if (
+      existente.precio_venta_centavos !== producto.precio_venta_centavos ||
+      existente.moneda_precio !== producto.moneda_precio
+    ) {
+      entradas.push({
+        fecha_hora_iso: iso,
+        tipo: 'precio',
+        objeto: producto.nombre,
+        producto_id: producto.id,
+        producto_nombre: producto.nombre,
+        valor_anterior: existente.precio_venta_centavos,
+        valor_nuevo: producto.precio_venta_centavos,
+        moneda_anterior: existente.moneda_precio,
+        moneda_nueva: producto.moneda_precio,
+        escala: 'centavos',
+        origen: 'Manual',
+        rol,
+      });
+    }
+    if (
+      existente.costo_reposicion_centavos !== producto.costo_reposicion_centavos ||
+      existente.moneda_costo !== producto.moneda_costo
+    ) {
+      entradas.push({
+        fecha_hora_iso: iso,
+        tipo: 'costo',
+        objeto: producto.nombre,
+        producto_id: producto.id,
+        producto_nombre: producto.nombre,
+        valor_anterior: existente.costo_reposicion_centavos,
+        valor_nuevo: producto.costo_reposicion_centavos,
+        moneda_anterior: existente.moneda_costo,
+        moneda_nueva: producto.moneda_costo,
+        escala: 'centavos',
+        origen: 'Manual',
+        rol,
+      });
+    }
+    if (entradas.length > 0) {
+      await registrarCambiosHistorial(entradas);
+    }
+  }
+
   return producto;
 }
 
@@ -1593,6 +1648,8 @@ export async function actualizarConfiguracionYTasas(params: {
   const { fecha, hora, iso } = obtenerFechaHoraLocal();
   const monedasACheck: Array<'USD' | 'EUR' | 'MLC'> = ['USD', 'EUR', 'MLC'];
   const detalleNuevo: TasasDetallePorMoneda = { ...(actual.tasas_detalle ?? {}) };
+  const entradasHistorial: EntradaCambioHistorial[] = [];
+  const rol = rolDesdeUsuario(params.usuario);
   let huboCambioTasa = false;
 
   for (const m of monedasACheck) {
@@ -1612,6 +1669,18 @@ export async function actualizarConfiguracionYTasas(params: {
         usuario_id: params.usuario.id,
         usuario_nombre: params.usuario.nombre,
       } satisfies HistorialTasa);
+      entradasHistorial.push({
+        fecha_hora_iso: iso,
+        tipo: 'tasa',
+        objeto: m,
+        valor_anterior: anterior,
+        valor_nuevo: nueva,
+        moneda_anterior: 'CUP',
+        moneda_nueva: 'CUP',
+        escala: 'centavos',
+        origen: 'Manual',
+        rol,
+      });
     }
     if (anterior !== nueva || params.forzarManualTodas || params.marcarTasaActualizada) {
       detalleNuevo[m] = {
@@ -1642,6 +1711,9 @@ export async function actualizarConfiguracionYTasas(params: {
   });
 
   await txDone(tx);
+  if (entradasHistorial.length > 0) {
+    await registrarCambiosHistorial(entradasHistorial);
+  }
 }
 
 export async function actualizarTasasAutomaticas(params: {
@@ -1664,6 +1736,8 @@ export async function actualizarTasasAutomaticas(params: {
 
   const monedasACheck: Array<'USD' | 'EUR' | 'MLC'> = ['USD', 'EUR', 'MLC'];
   const detalleNuevo: TasasDetallePorMoneda = { ...(actual.tasas_detalle ?? {}) };
+  const entradasHistorial: EntradaCambioHistorial[] = [];
+  const rol = rolDesdeUsuario(params.usuario);
 
   for (const m of monedasACheck) {
     const anterior = actual.tasas_actuales[m];
@@ -1685,6 +1759,18 @@ export async function actualizarTasasAutomaticas(params: {
           ? `${params.usuario.nombre} (elTOQUE)`
           : 'elTOQUE (automático)',
       } satisfies HistorialTasa);
+      entradasHistorial.push({
+        fecha_hora_iso: ahoraIso,
+        tipo: 'tasa',
+        objeto: m,
+        valor_anterior: anterior,
+        valor_nuevo: nueva,
+        moneda_anterior: 'CUP',
+        moneda_nueva: 'CUP',
+        escala: 'centavos',
+        origen: 'Automático elTOQUE',
+        rol,
+      });
     }
     detalleNuevo[m] = {
       valor_centavos: nueva,
@@ -1707,6 +1793,9 @@ export async function actualizarTasasAutomaticas(params: {
   });
 
   await txDone(tx);
+  if (entradasHistorial.length > 0) {
+    await registrarCambiosHistorial(entradasHistorial);
+  }
 }
 
 export async function actualizarConfiguracionPreciosSugeridos(params: {
@@ -1743,6 +1832,19 @@ export async function actualizarConfiguracionPreciosSugeridos(params: {
   const actual = await reqToPromise<Configuracion | undefined>(configStore.get('global'));
   if (!actual) throw new Error('Configuración no encontrada.');
 
+  const impAnterior = Math.max(
+    0,
+    Math.trunc(actual.impuesto_ventas_bp ?? PARAMETROS_PRECIOS_DEFECTO.impuesto_ventas_bp)
+  );
+  const marAnterior = Math.max(
+    0,
+    Math.trunc(actual.margen_deseado_bp ?? PARAMETROS_PRECIOS_DEFECTO.margen_deseado_bp)
+  );
+  const umbAnterior = Math.max(
+    0,
+    Math.trunc(actual.umbral_aviso_tasa_bp ?? PARAMETROS_PRECIOS_DEFECTO.umbral_aviso_tasa_bp)
+  );
+
   const { iso } = obtenerFechaHoraLocal();
   configStore.put({
     ...actual,
@@ -1753,6 +1855,48 @@ export async function actualizarConfiguracionPreciosSugeridos(params: {
     actualizado_en: iso,
   });
   await txDone(tx);
+
+  const rol = rolDesdeUsuario(params.usuario);
+  const entradasHistorial: EntradaCambioHistorial[] = [];
+  if (imp !== impAnterior) {
+    entradasHistorial.push({
+      fecha_hora_iso: iso,
+      tipo: 'ajuste',
+      objeto: 'Impuestos %',
+      valor_anterior: impAnterior,
+      valor_nuevo: imp,
+      escala: 'bp',
+      origen: 'Manual',
+      rol,
+    });
+  }
+  if (mar !== marAnterior) {
+    entradasHistorial.push({
+      fecha_hora_iso: iso,
+      tipo: 'ajuste',
+      objeto: 'Margen %',
+      valor_anterior: marAnterior,
+      valor_nuevo: mar,
+      escala: 'bp',
+      origen: 'Manual',
+      rol,
+    });
+  }
+  if (umb !== umbAnterior) {
+    entradasHistorial.push({
+      fecha_hora_iso: iso,
+      tipo: 'ajuste',
+      objeto: 'Umbral %',
+      valor_anterior: umbAnterior,
+      valor_nuevo: umb,
+      escala: 'bp',
+      origen: 'Manual',
+      rol,
+    });
+  }
+  if (entradasHistorial.length > 0) {
+    await registrarCambiosHistorial(entradasHistorial);
+  }
 }
 
 export async function aprobarPreciosProductos(params: {
@@ -1784,6 +1928,8 @@ export async function aprobarPreciosProductos(params: {
 
   const prodStore = tx.objectStore(STORES.PRODUCTOS);
   const { iso } = obtenerFechaHoraLocal();
+  const entradasHistorial: EntradaCambioHistorial[] = [];
+  const rol = rolDesdeUsuario(params.usuario);
   let aprobados = 0;
 
   for (const item of params.aprobaciones) {
@@ -1802,6 +1948,23 @@ export async function aprobarPreciosProductos(params: {
       throw new Error(`Precio o tasa inválidos para "${prod.nombre}".`);
     }
 
+    if (prod.precio_venta_centavos !== precioAprobado) {
+      entradasHistorial.push({
+        fecha_hora_iso: iso,
+        tipo: 'precio',
+        objeto: prod.nombre,
+        producto_id: prod.id,
+        producto_nombre: prod.nombre,
+        valor_anterior: prod.precio_venta_centavos,
+        valor_nuevo: precioAprobado,
+        moneda_anterior: prod.moneda_precio,
+        moneda_nueva: prod.moneda_precio,
+        escala: 'centavos',
+        origen: 'Aprobación de precio sugerido',
+        rol,
+      });
+    }
+
     prodStore.put({
       ...prod,
       precio_venta_centavos: precioAprobado,
@@ -1817,6 +1980,9 @@ export async function aprobarPreciosProductos(params: {
   }
 
   await txDone(tx);
+  if (entradasHistorial.length > 0) {
+    await registrarCambiosHistorial(entradasHistorial);
+  }
   return aprobados;
 }
 
@@ -2051,6 +2217,7 @@ export async function exportarRespaldoJSON(usuario: UsuarioSesion): Promise<stri
       movimientos_caja: estado.movimientosCaja,
       cierres_caja: estado.cierresCaja,
       respaldos_log: [nuevoLog, ...estado.respaldosLog],
+      historial_cambios: await cargarHistorialCambios(),
     },
   };
 
@@ -2118,6 +2285,9 @@ export async function importarRespaldoJSON(
   } satisfies RespaldoLog);
 
   await txDone(tx);
+  if (Array.isArray(a.historial_cambios) && a.historial_cambios.length > 0) {
+    await importarHistorialCambiosSinDuplicados(a.historial_cambios);
+  }
 }
 
 function escaparCsv(valor: string | number | null | undefined): string {

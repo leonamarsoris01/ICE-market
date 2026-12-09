@@ -52,6 +52,7 @@ import {
 } from '../lib/preciosSugeridos';
 import {
   MONEDAS,
+  type CambioHistorial,
   type Configuracion,
   type HistorialTasa,
   type Moneda,
@@ -65,10 +66,12 @@ import {
   type Venta,
   type VentaItem,
 } from '../types/modelo';
+import { HistorialCambiosSection } from './HistorialCambiosSection';
 
 interface AjustesRespaldoViewProps {
   configuracion: Configuracion;
   historialTasas: HistorialTasa[];
+  historialCambios: CambioHistorial[];
   usuarios: Usuario[];
   ventas: Venta[];
   movimientosCaja: MovimientoCaja[];
@@ -132,6 +135,7 @@ function descargarArchivo(nombre: string, contenido: string, tipoMime: string) {
 export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   configuracion,
   historialTasas,
+  historialCambios,
   usuarios,
   ventas,
   movimientosCaja,
@@ -1522,6 +1526,11 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </div>
         </form>
       </section>
+
+      {/* Historial de cambios (solo Dueño) */}
+      {usuario.rol === 'DUENO' && (
+        <HistorialCambiosSection historial={historialCambios} />
+      )}
 
       {/* Datos de ejemplo (solo Dueño) */}
       {usuario.rol === 'DUENO' && (
